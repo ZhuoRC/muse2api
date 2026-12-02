@@ -1964,7 +1964,8 @@ def list_accounts(_=Depends(auth)):
         account["next_keepalive_at"] = next_keepalive_at(account, now, next_run)
     return {"accounts": accounts, "stats": store.stats(),
             "keepalive": {"interval": KEEPALIVE_INTERVAL_SECONDS, "next_run": next_run,
-                          "running": KEEPALIVE_STATE.get("running", False)}}
+                          "running": KEEPALIVE_STATE.get("running", False)},
+            "quota_all": _quota_all_status()}
 
 
 @app.post("/admin/accounts")
@@ -2221,6 +2222,18 @@ def relogin(_=Depends(auth)):
 
 
 # ------------------------- 管理：额度 -------------------------
+def _quota_sync(aid: str) -> dict:
+    """打开 Settings 面板实时读一个账号的额度并写回账号记录；读不到就抛错、不覆盖旧缓存。"""
+    with GEN_LOCK, _account_operation(aid) as acc:
+        engine.start()
+        q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+        if not q.get("found"):
+            raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
+        q["checked_at"] = int(time.time())
+        store.update_account(aid, quota=q)
+        return q
+
+
 @app.post("/admin/accounts/{aid}/quota")
 async def query_quota(aid: str, _=Depends(auth)):
     """打开 muse.ai 的 Settings 面板读该账号的额度（实时），并缓存到账号记录。
@@ -2235,18 +2248,8 @@ async def query_quota(aid: str, _=Depends(auth)):
     if not acc.get("cookies"):
         raise HTTPException(400, "该账号没有 cookie")
 
-    def _probe():
-        with GEN_LOCK, _account_operation(aid) as acc:
-            engine.start()
-            q = engine.quota(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
-            if not q.get("found"):
-                raise MuseGenerationError("额度面板未读到有效数据；旧缓存未覆盖")
-            q["checked_at"] = int(time.time())
-            store.update_account(aid, quota=q)
-            return q
-
     try:
-        return await asyncio.to_thread(_probe)
+        return await asyncio.to_thread(_quota_sync, aid)
     except HTTPException:
         raise
     except MuseAuthError as exc:
@@ -2256,6 +2259,74 @@ async def query_quota(aid: str, _=Depends(auth)):
         raise HTTPException(502, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"额度查询失败: {exc}") from exc
+
+
+QUOTA_ALL_LOCK = threading.Lock()
+QUOTA_ALL_STATE: dict[str, Any] = {
+    "running": False, "started_at": None, "finished_at": None,
+    "total": 0, "done": 0, "current": None, "results": [],
+}
+
+
+def _quota_one_for_all(aid: str) -> dict:
+    try:
+        q = _quota_sync(aid)
+        return {"ok": True, "weekly_used_pct": q.get("weekly_used_pct"), "plan": q.get("plan")}
+    except MuseAuthError as exc:
+        store.mark(aid, False, str(exc)[:200])
+        return {"ok": False, "error": str(exc)[:200]}
+    except HTTPException as exc:
+        return {"ok": False, "error": str(exc.detail)[:200]}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
+def _run_quota_all(targets: list[dict]) -> None:
+    try:
+        for acc in targets:
+            aid, label = acc["id"], acc.get("label", acc["id"])
+            QUOTA_ALL_STATE["current"] = {"id": aid, "label": label}
+            log.info("【批量额度】正在查询账号 %s (%s)", label, aid)
+            res = _quota_one_for_all(aid)
+            QUOTA_ALL_STATE["results"].append({"id": aid, "label": label, **res})
+            QUOTA_ALL_STATE["done"] += 1
+    finally:
+        QUOTA_ALL_STATE["current"] = None
+        QUOTA_ALL_STATE["finished_at"] = int(time.time())
+        QUOTA_ALL_STATE["running"] = False
+        QUOTA_ALL_LOCK.release()
+
+
+def _quota_all_status() -> dict:
+    s = dict(QUOTA_ALL_STATE)
+    s["results"] = list(QUOTA_ALL_STATE["results"])
+    s["ok_count"] = sum(1 for r in s["results"] if r.get("ok"))
+    s["failed_count"] = len(s["results"]) - s["ok_count"]
+    return s
+
+
+@app.post("/admin/quota/all")
+def query_all_quota(include_disabled: bool = False, _=Depends(auth)):
+    """后台串行查询所有有 cookie 的账号的额度（默认只查启用的）；进度用 GET /admin/quota/all 查看。"""
+    if not QUOTA_ALL_LOCK.acquire(blocking=False):
+        return {"status": "busy", **_quota_all_status()}
+    try:
+        targets = [a for a in store.list_accounts()
+                   if (include_disabled or a.get("enabled", True)) and a.get("cookie_count")]
+        QUOTA_ALL_STATE.update(running=True, started_at=int(time.time()), finished_at=None,
+                               total=len(targets), done=0, current=None, results=[])
+        threading.Thread(target=_run_quota_all, args=(targets,), daemon=True).start()
+    except BaseException:
+        QUOTA_ALL_STATE["running"] = False
+        QUOTA_ALL_LOCK.release()
+        raise
+    return {"status": "started", **_quota_all_status()}
+
+
+@app.get("/admin/quota/all")
+def query_all_quota_status(_=Depends(auth)):
+    """批量额度查询的进度与每个账号的结果。"""
+    return _quota_all_status()
 
 
 @app.post("/admin/quota")

@@ -378,6 +378,7 @@
         </div>
         <div style="display:flex;gap:8px;align-items:center">
           <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer"><input type="checkbox" id="showDisabled" onchange="toggleShowDisabled()"> 显示已禁用账号</label>
+          <button class="secondary" id="btnQuotaAll" onclick="quotaAll()" style="font-size:12px;padding:6px 14px" title="逐个打开 muse.ai 读取额度，一次只查一个账号">📊 查询所有账号额度</button>
           <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ 一键保活所有账号</button>
         </div>
       </div>
@@ -942,6 +943,10 @@ const I18N_EN = {
   "不保活": "not kept alive",
   "导入后自动测试中…": "Testing after import…",
   "⚡ 一键保活所有账号": "⚡ Keep all accounts alive now",
+  "📊 查询所有账号额度": "📊 Check quota of all accounts",
+  "逐个打开 muse.ai 读取额度，一次只查一个账号": "Opens muse.ai for each account in turn to read its quota, one account at a time",
+  "批量额度查询已在后台运行": "Bulk quota check is already running in the background",
+  "没有可查询的账号": "No accounts to check",
   "标签": "Label",
   "账号 ID": "Account ID",
   "状态": "Status",
@@ -1301,6 +1306,9 @@ const I18N_EN_PATTERNS = ([
   ["额外代币：剩 (.*)（已用 (.*)%）", "Extra tokens: $1 left ($2% used)"],
   ["查询时间：(.*)", "Checked at: $1"],
   ["(.*) · 已用 ([\\d.?]+)%", "$1 · $2% used"],
+  ["额度查询中 (\\d+)/(\\d+)…", "Checking quota $1/$2…"],
+  ["开始逐个查询 (\\d+) 个账号的额度…", "Checking quota of $1 accounts one by one…"],
+  ["额度查询完成：成功 (\\d+) 个，失败 (\\d+) 个(.*)", "Quota check finished: $1 succeeded, $2 failed$3"],
   ["额度：(.*?)，周用量已用 (.*?)%，额外剩 (.*)", "Quota: $1, weekly usage $2% used, extra left $3"],
   ["额度：(.*?)，周用量已用 (.*?)%", "Quota: $1, weekly usage $2% used"],
   ["已于 (.*?) 过期（按 hatch_vml 约 2 天寿命推算，未取到精确 expires）", "Expired at $1 (estimated from the ~2-day hatch_vml lifetime; exact expiry not available)"],
@@ -1773,6 +1781,10 @@ async function loadPool(){
     $('poolCount').textContent = hidden ? `${shown.length} / ${accounts.length}（已隐藏 ${hidden} 个禁用账号）` : accounts.length;
     $('pAcc').className = 'pill ' + (accounts.length ? 'on' : 'off');
     $('pAcc').innerHTML = `<span class="led"></span>账号 <b>${accounts.length}</b>`;
+    if (d.quota_all){
+      renderQuotaAll(d.quota_all);
+      if (d.quota_all.running) pollQuotaAll();
+    }
 
     // 快过期 / 已过期提醒。hatch_vml 只有约 2 天寿命，且不会因为使用而延长，
     // 所以这里是刚需提醒，不是锦上添花。
@@ -1972,6 +1984,59 @@ async function testProxy(){
 $('proxyForm').addEventListener('submit', event => { event.preventDefault(); saveProxy(false); });
 $('proxyRemove').addEventListener('click', () => saveProxy(true));
 $('proxyTest').addEventListener('click', testProxy);
+
+let quotaAllSeenRunning = false;
+function renderQuotaAll(st){
+  const btn = $('btnQuotaAll');
+  if (!btn || !st) return;
+  if (st.running){
+    quotaAllSeenRunning = true;
+    btn.disabled = true;
+    const cur = st.current ? `（${st.current.label}）` : '';
+    btn.innerText = `额度查询中 ${st.done}/${st.total}…`;
+    btn.title = '正在查询' + cur;
+    return;
+  }
+  btn.disabled = false;
+  btn.innerText = '📊 查询所有账号额度';
+  btn.title = '逐个打开 muse.ai 读取额度，一次只查一个账号';
+  if (quotaAllSeenRunning){
+    quotaAllSeenRunning = false;
+    const failed = (st.results || []).filter(r => !r.ok);
+    const detail = failed.length ? '：' + failed.map(r => `${r.label}（${r.error}）`).join('；') : '';
+    toast(`额度查询完成：成功 ${st.ok_count} 个，失败 ${st.failed_count} 个${detail}`, failed.length ? 'warn' : 'ok');
+  }
+}
+
+async function quotaAll(){
+  const includeDisabled = $('showDisabled').checked;
+  try{
+    const r = await api('/admin/quota/all?include_disabled=' + includeDisabled, {method:'POST'});
+    if (r.status === 'busy'){
+      toast('批量额度查询已在后台运行', 'warn');
+    }else if (!r.total){
+      toast('没有可查询的账号', 'warn');
+    }else{
+      toast(`开始逐个查询 ${r.total} 个账号的额度…`);
+    }
+    renderQuotaAll(r);
+    pollQuotaAll();
+  }catch(e){ toast('额度查询失败：' + e.message, 'bad'); }
+}
+
+let quotaAllTimer = null;
+function pollQuotaAll(){
+  if (quotaAllTimer) return;
+  quotaAllTimer = setInterval(async () => {
+    try{
+      const st = await api('/admin/quota/all');
+      const before = $('btnQuotaAll').innerText;
+      renderQuotaAll(st);
+      if (!st.running){ clearInterval(quotaAllTimer); quotaAllTimer = null; loadPool(); }
+      else if ($('btnQuotaAll').innerText !== before) loadPool();
+    }catch(e){ clearInterval(quotaAllTimer); quotaAllTimer = null; }
+  }, 2000);
+}
 
 async function keepaliveOne(id){
   toast('正在为该账号执行会话静默续期…');
