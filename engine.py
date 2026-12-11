@@ -1036,7 +1036,8 @@ class MuseEngine:
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
-        "  var isVid = (tid || '').includes('video') || !!v;"
+        "  var wrap = (el.matches && el.matches('[data-hatch-video-wrapper]')) ? el : el.querySelector('[data-hatch-video-wrapper]');"
+        "  var isVid = (tid || '').includes('video') || !!v || !!wrap;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  if(src && !seen.has(src)){"
@@ -1048,6 +1049,8 @@ class MuseEngine:
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
+        "      vWrap: !!wrap,"
+        "      vName: wrap ? (wrap.getAttribute('aria-label') || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
         "    });"
@@ -1277,6 +1280,7 @@ class MuseEngine:
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or bool(a.get("vWrap"))
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1292,7 +1296,7 @@ class MuseEngine:
                 # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
                 if expect == "video":
                     check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
+                        src if src.endswith((".mp4", ".webm", ".mov")) or att.get("vWrap") else ""
                     )
                 else:
                     check_src = src
@@ -1712,6 +1716,58 @@ class MuseEngine:
             log.warning("查看器里没有出现比 %sx%s 更大的图片，先返回缩略图", w, h)
         return best
 
+    # muse.ai 2026-12-10 起视频结果在聊天里只是一个带封面的外壳
+    # （[data-hatch-video-wrapper]，里面只有 <img> 封面），真正的 <video> 要点开查看器
+    # （[data-hatch-media-lightbox]）才挂上。这里点开它、等查看器里的视频读到元数据。
+    _OPEN_VIDEO_VIEWER_JS = r"""(function(poster){
+      var ws=[...document.querySelectorAll('[data-hatch-video-wrapper]')];
+      var w=ws.filter(function(x){var i=x.querySelector('img');
+        return x.getAttribute('data-hatch-video-poster')===poster||(i&&(i.currentSrc||i.src)===poster);}).pop()||ws.pop();
+      if(!w) return 'no-wrapper';
+      w.click(); return 'clicked';
+    })(%s)"""
+    _VIEWER_VIDEO_JS = r"""(function(){
+      var best=null;
+      document.querySelectorAll('[data-hatch-media-lightbox] video,[role=dialog] video,[aria-modal=true] video').forEach(function(v){
+        var s=v.currentSrc||v.src||'';
+        if(!s||!(v.videoWidth>0)||!(v.duration>0)) return;
+        var area=v.videoWidth*v.videoHeight;
+        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,dur:v.duration,area:area};
+      });
+      return JSON.stringify(best);
+    })()"""
+
+    def _lightbox_video(self, att: dict, timeout: float = 45.0) -> dict | None:
+        """{src, w, h, dur} of the generated video shown in muse's media viewer, or None."""
+        try:
+            opened = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(att.get("src") or ""))
+        except Exception as exc:  # noqa: BLE001
+            opened = "error: %s" % type(exc).__name__
+        if opened != "clicked":
+            log.warning("视频结果没能打开查看器（%s）", opened)
+            return None
+        best, stable = None, 0
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                raw = self.page.js(self._VIEWER_VIDEO_JS)
+                cur = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            if not cur:
+                continue
+            if best and cur["src"] == best["src"]:
+                stable += 1
+            else:
+                best, stable = cur, 0
+            if stable >= 2:
+                return best
+        if best:
+            return best
+        log.warning("查看器里 %.0f 秒内没有出现可读取的视频", timeout)
+        return None
+
     def _close_viewer(self):
         try:
             self.page.js(self._CLOSE_VIEWER_JS)
@@ -2024,6 +2080,18 @@ class MuseEngine:
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
             out_w, out_h = att.get("w"), att.get("h")
+            viewer_open = False
+            if expect == "video" and att.get("vWrap") and not att.get("vSrc"):
+                shown = self._lightbox_video(att)
+                viewer_open = True
+                if not shown:
+                    self._close_viewer()
+                    self._debug_dump("no-lightbox-video")
+                    raise MuseGenerationError("视频已生成，但打开查看器后没有出现可读取的视频")
+                selected_src = shown["src"]
+                out_w, out_h = shown["w"], shown["h"]
+                log.info("从查看器取视频 %sx%s %.1fs（%s）", shown["w"], shown["h"],
+                         shown.get("dur") or 0, (att.get("vName") or "")[:80])
             full = self._full_image_src(att) if expect == "image" else None
             if full:
                 try:
@@ -2039,6 +2107,8 @@ class MuseEngine:
                     data, mime, url = self.extract_bytes(selected_src, expect=expect)
             except Exception:  # noqa: BLE001
                 self._debug_dump("extract-fail")
+            if viewer_open:
+                self._close_viewer()
 
             if data and hashlib.sha256(data).hexdigest() in upload_hashes:
                 log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
