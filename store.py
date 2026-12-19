@@ -213,20 +213,17 @@ class Store:
                 _write(self.cfg.accounts_file, self.accounts)
             return acc
 
-    VIDEO_QUOTA_WINDOW = 7 * 24 * 3600
-    VIDEO_QUOTA_FALLBACK = 24 * 3600
-    VIDEO_QUOTA_MIN = 3600
+    VIDEO_QUOTA_RECHECK = 6 * 3600
 
     def video_quota_eta(self, aid: str, now: int | None = None) -> int:
-        """Muse counts videos over a rolling 7 days: the oldest video this account made in
-        the window ages out first. With no history here, try again after a day."""
-        now = int(now or time.time())
-        made = sorted(int(t.get("created_at") or 0) for t in self.tasks.values()
-                      if t.get("kind") == "video" and t.get("status") == "completed"
-                      and t.get("account") == aid
-                      and int(t.get("created_at") or 0) > now - self.VIDEO_QUOTA_WINDOW)
-        eta = made[0] + self.VIDEO_QUOTA_WINDOW if made else now + self.VIDEO_QUOTA_FALLBACK
-        return max(eta, now + self.VIDEO_QUOTA_MIN)
+        """When to try this account for video again.
+
+        Muse's weekly video limit is neither the weekly token limit nor the additional
+        tokens: an account stayed refused with 2% weekly used and 867M additional tokens
+        left, another kept making videos at 99%, and the block outlived the token reset
+        shown on the usage panel. Muse gives no reset time, so ask again after a few hours;
+        a refused try costs about a minute and a half and moves on to the next account."""
+        return int(now or time.time()) + self.VIDEO_QUOTA_RECHECK
 
     def block_video_quota(self, aid: str, now: int | None = None) -> int:
         now = int(now or time.time())
@@ -235,8 +232,8 @@ class Store:
             for a in self.accounts:
                 if a["id"] == aid:
                     a["video_quota_until"] = until
-                    a["note"] = ("视频额度用完（过去 7 天），预计 "
-                                 + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + " 恢复")
+                    a["note"] = ("视频周额度用完，"
+                                 + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + " 后再试")
                     a["checked_at"] = now
             _write(self.cfg.accounts_file, self.accounts)
             return until

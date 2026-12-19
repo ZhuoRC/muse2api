@@ -242,15 +242,15 @@ class MuseModelRefusalError(MuseGenerationError):
 
 
 class MuseVideoQuotaError(MuseModelRefusalError):
-    """Muse refused because this account's rolling 7-day video limit is used up."""
+    """Muse refused because this account's weekly video limit is used up."""
 
 
 class MuseVideoQuotaExhausted(MuseGenerationError):
-    """Every usable account is waiting for its 7-day video limit to reset."""
+    """Every usable account is waiting out its weekly video limit."""
 
 
 VIDEO_QUOTA_REFUSAL = re.compile(
-    r"video\s+limit|limit\s+for\s+the\s+(?:last|past)\s+7\s+days|(?:7|七)\s*天.{0,8}(?:视频)?.{0,4}(?:额度|上限|限额)"
+    r"video\s+(?:generation\s+)?limit|limit\s+for\s+the\s+(?:last|past)\s+7\s+days|(?:7|七)\s*天.{0,8}(?:视频)?.{0,4}(?:额度|上限|限额)"
     r"|视频.{0,6}(?:额度|上限|限额).{0,12}(?:用完|已满|达到|到达|挡)",
     re.IGNORECASE)
 

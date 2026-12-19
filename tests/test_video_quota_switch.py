@@ -1,4 +1,4 @@
-"""A used-up 7-day video limit skips that account until it resets and retries on the next one."""
+"""A used-up weekly video limit skips that account for a few hours and retries on the next one."""
 import importlib.util
 import os
 from pathlib import Path
@@ -12,6 +12,8 @@ sys.path.insert(0, str(ROOT))
 
 QUOTA_EN = ("模型未生成媒体，仅返回文本: That generation failed — the video limit for the last 7 days "
             "has been reached, so no clip was produced.")
+QUOTA_WEEKLY = ("模型未生成媒体，仅返回文本: Muse: You\u2019ve reached your weekly video generation limit. "
+                "Upgrade now to create more videos. Upgrade")
 QUOTA_ZH = "模型未生成媒体，仅返回文本: 生成尝试被过去 7 天的视频额度挡下了，这次没有生成出视频。"
 CONFLICT = "模型未生成媒体，仅返回文本: 先暂停生成 — 首帧与文字描述有关键冲突，我没有自行取舍。"
 BUSY = "模型未生成媒体，仅返回文本: 这次生成失败了：视频服务当前繁忙，没有生成可播放的 MP4。"
@@ -28,20 +30,20 @@ with tempfile.TemporaryDirectory() as home:
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)
 
-    for text, want in ((QUOTA_EN, True), (QUOTA_ZH, True), (CONFLICT, False), (BUSY, False)):
+    for text, want in ((QUOTA_EN, True), (QUOTA_WEEKLY, True), (QUOTA_ZH, True), (CONFLICT, False), (BUSY, False)):
         assert app.is_video_quota_refusal(text) is want, text
-    print("PASS: the 7-day video limit is told apart from refusals and a busy service")
+    print("PASS: the weekly video limit is told apart from refusals and a busy service")
 
     one = app.store.add_account(cookies("one"), "one")
     two = app.store.add_account(cookies("two"), "two")
     now = int(time.time())
     app.store.tasks["task_old"] = {"id": "task_old", "kind": "video", "status": "completed",
                                    "account": one["id"], "created_at": now - 5 * 24 * 3600}
-    app.store.tasks["task_new"] = {"id": "task_new", "kind": "video", "status": "completed",
-                                   "account": one["id"], "created_at": now - 3600}
-    assert app.store.video_quota_eta(one["id"], now) == now - 5 * 24 * 3600 + 7 * 24 * 3600
-    assert app.store.video_quota_eta(two["id"], now) == now + 24 * 3600, "no history here: try again in a day"
-    print("PASS: the reset is estimated from the oldest video in the rolling 7 days")
+    app.store.update_account(one["id"], quota={"weekly_reset": "Dec 25", "weekly_used_pct": 2,
+                                               "extra_left": "867M tokens left", "found": True})
+    assert app.store.video_quota_eta(one["id"], now) == now + 6 * 3600
+    assert app.store.video_quota_eta(two["id"], now) == now + 6 * 3600
+    print("PASS: a blocked account is asked again after a few hours whatever its history or token quota")
 
     calls = []
 
@@ -65,8 +67,8 @@ with tempfile.TemporaryDirectory() as home:
     assert calls == ["one", "two"] and used == two["id"], (calls, used)
     blocked = app.store.video_quota_blocked()
     assert set(blocked) == {one["id"]} and blocked[one["id"]] > now
-    assert "视频额度用完" in app.store.get_account(one["id"])["note"]
-    print("PASS: a used-up account is skipped until it resets and the video is made on the next one")
+    assert "视频周额度用完" in app.store.get_account(one["id"])["note"]
+    print("PASS: a used-up account is skipped for a few hours and the video is made on the next one")
 
     calls.clear()
     res, used = run()
@@ -90,11 +92,11 @@ with tempfile.TemporaryDirectory() as home:
     try:
         run(gen=everyone_out)
     except app.MuseVideoQuotaExhausted as exc:
-        assert "所有 2 个账号的视频额度都用完了" in str(exc) and "恢复" in str(exc), str(exc)
+        assert "所有 2 个账号的视频周额度都用完了" in str(exc) and "后再试" in str(exc), str(exc)
     else:
-        raise AssertionError("all accounts used up must fail with the reset time")
+        raise AssertionError("all accounts used up must fail with the retry time")
     assert calls == ["two"], calls
-    print("PASS: when every account is used up the task fails at once and says when the first one resets")
+    print("PASS: when every account is used up the task fails at once and says when the first one is tried again")
 
     try:
         run(gen=first_is_out_of_videos)

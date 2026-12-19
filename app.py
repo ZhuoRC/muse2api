@@ -168,7 +168,7 @@ class AccountPoolManager:
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
                     if account_id in blocked:
                         raise MuseVideoQuotaExhausted(
-                            f"指定账号的视频额度用完了（过去 7 天），预计 {_utc(blocked[account_id])} 恢复")
+                            f"指定账号的视频周额度用完了，{_utc(blocked[account_id])} 后再试")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -191,7 +191,7 @@ class AccountPoolManager:
                 waiting = [blocked[a["id"]] for a in live if a["id"] in blocked]
                 if waiting and len(waiting) == len(live):
                     raise MuseVideoQuotaExhausted(
-                        f"所有 {len(live)} 个账号的视频额度都用完了（过去 7 天），最早 {_utc(min(waiting))} 恢复")
+                        f"所有 {len(live)} 个账号的视频周额度都用完了，最早 {_utc(min(waiting))} 后再试")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -1281,7 +1281,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             except MuseModelRefusalError as exc:
                 if quota_kind and is_video_quota_refusal(str(exc)):
                     until = store.block_video_quota(cur_acc["id"])
-                    log.warning("Account %s hit the 7-day video limit; skipped until %s",
+                    log.warning("Account %s hit the weekly video limit; skipped until %s",
                                 cur_acc.get("label") or cur_acc["id"], _utc(until))
                     last_exc = MuseVideoQuotaError(str(exc))
                 else:
