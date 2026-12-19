@@ -241,6 +241,24 @@ class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
 
 
+class MuseVideoQuotaError(MuseModelRefusalError):
+    """Muse refused because this account's rolling 7-day video limit is used up."""
+
+
+class MuseVideoQuotaExhausted(MuseGenerationError):
+    """Every usable account is waiting for its 7-day video limit to reset."""
+
+
+VIDEO_QUOTA_REFUSAL = re.compile(
+    r"video\s+limit|limit\s+for\s+the\s+(?:last|past)\s+7\s+days|(?:7|七)\s*天.{0,8}(?:视频)?.{0,4}(?:额度|上限|限额)"
+    r"|视频.{0,6}(?:额度|上限|限额).{0,12}(?:用完|已满|达到|到达|挡)",
+    re.IGNORECASE)
+
+
+def is_video_quota_refusal(text: str) -> bool:
+    return bool(VIDEO_QUOTA_REFUSAL.search(text or ""))
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 

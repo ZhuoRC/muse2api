@@ -54,6 +54,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseSessionUnavailable
+from engine import MuseVideoQuotaError, MuseVideoQuotaExhausted, is_video_quota_refusal
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -133,6 +134,10 @@ class ConcurrencyLock:
         self.release()
 
 
+def _utc(ts: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
 class AccountPoolManager:
     """账号并发冲突管理器：确保同一账号不会同时被两个并发任务操作，多账号则并行执行。"""
     def __init__(self, store_instance):
@@ -140,9 +145,15 @@ class AccountPoolManager:
         self.busy_accounts: set[str] = set()
         self.cond = threading.Condition()
 
+    def _quota_blocked(self, quota_kind: str | None) -> dict[str, int]:
+        if quota_kind != "video" or not hasattr(self.store, "video_quota_blocked"):
+            return {}
+        return self.store.video_quota_blocked()
+
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                quota_kind: str | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
@@ -150,20 +161,24 @@ class AccountPoolManager:
                 if remaining is not None and remaining <= 0:
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
 
+                blocked = self._quota_blocked(quota_kind)
                 if account_id:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if account_id in blocked:
+                        raise MuseVideoQuotaExhausted(
+                            f"指定账号的视频额度用完了（过去 7 天），预计 {_utc(blocked[account_id])} 恢复")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
+                    pref = preferred_id if preferred_id not in self.busy_accounts and preferred_id not in blocked else None
                     acc = self.store.pick_account(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=self.busy_accounts | set(blocked),
                         record_use=record_use,
                     )
                     if acc:
@@ -173,6 +188,10 @@ class AccountPoolManager:
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                waiting = [blocked[a["id"]] for a in live if a["id"] in blocked]
+                if waiting and len(waiting) == len(live):
+                    raise MuseVideoQuotaExhausted(
+                        f"所有 {len(live)} 个账号的视频额度都用完了（过去 7 天），最早 {_utc(min(waiting))} 恢复")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -1186,32 +1205,49 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 deadline += waited
             _generation_callback(on_queue, queued)
 
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True)
+    quota_kind = "video" if kind == "video" else None
+    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, quota_kind=quota_kind)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
+    retries = 0
+    switches = 0
+    attempt = 0
     try:
         if on_acquired:
             on_acquired()
-        for attempt in range(2):
+        while True:
+            quota_hit = isinstance(last_exc, MuseVideoQuotaError)
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
+            if (isinstance(last_exc, MuseModelRefusalError) and not quota_hit) or time.monotonic() >= deadline:
                 if last_exc is not None:
                     raise last_exc
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if attempt > 0:
+            if last_exc is not None:
+                # A used-up video limit moves to the next account and does not spend the retry.
+                if quota_hit:
+                    switches += 1
+                    if switches > len(store.accounts) or account_id:
+                        raise last_exc
+                else:
+                    retries += 1
+                    if retries >= 2:
+                        raise last_exc
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True)
+                    alt = lease(rotate=True, force_rotate=True, quota_kind=quota_kind)
+                except MuseVideoQuotaExhausted:
+                    raise
                 except (MuseAuthError, MuseGenerationError):
                     raise last_exc
                 cur_acc = alt
                 if not alt or (old_id and alt["id"] == old_id):
-                    break
-            _generation_callback(on_account, cur_acc["id"], attempt + 1)
+                    raise last_exc
+            attempt += 1
+            _generation_callback(on_account, cur_acc["id"], attempt)
             try:
                 _bind_account_proxy(cur_acc)
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
@@ -1242,6 +1278,19 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 last_exc = exc
                 store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}")
                 engine.close_current_page()
+            except MuseModelRefusalError as exc:
+                if quota_kind and is_video_quota_refusal(str(exc)):
+                    until = store.block_video_quota(cur_acc["id"])
+                    log.warning("Account %s hit the 7-day video limit; skipped until %s",
+                                cur_acc.get("label") or cur_acc["id"], _utc(until))
+                    last_exc = MuseVideoQuotaError(str(exc))
+                else:
+                    last_exc = exc
+                    store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+                try:
+                    engine.reset_thread()
+                except Exception:
+                    pass
             except MuseGenerationError as exc:
                 last_exc = exc
                 store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
@@ -1254,7 +1303,6 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 last_exc = MuseGenerationError(f"生成失败: {exc}")
             if on_error:
                 on_error(str(last_exc))
-        raise last_exc
     finally:
         if cur_acc:
             ACCOUNT_POOL.release(cur_acc.get("id"))

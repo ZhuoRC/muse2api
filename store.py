@@ -213,6 +213,39 @@ class Store:
                 _write(self.cfg.accounts_file, self.accounts)
             return acc
 
+    VIDEO_QUOTA_WINDOW = 7 * 24 * 3600
+    VIDEO_QUOTA_FALLBACK = 24 * 3600
+    VIDEO_QUOTA_MIN = 3600
+
+    def video_quota_eta(self, aid: str, now: int | None = None) -> int:
+        """Muse counts videos over a rolling 7 days: the oldest video this account made in
+        the window ages out first. With no history here, try again after a day."""
+        now = int(now or time.time())
+        made = sorted(int(t.get("created_at") or 0) for t in self.tasks.values()
+                      if t.get("kind") == "video" and t.get("status") == "completed"
+                      and t.get("account") == aid
+                      and int(t.get("created_at") or 0) > now - self.VIDEO_QUOTA_WINDOW)
+        eta = made[0] + self.VIDEO_QUOTA_WINDOW if made else now + self.VIDEO_QUOTA_FALLBACK
+        return max(eta, now + self.VIDEO_QUOTA_MIN)
+
+    def block_video_quota(self, aid: str, now: int | None = None) -> int:
+        now = int(now or time.time())
+        with _LOCK:
+            until = self.video_quota_eta(aid, now)
+            for a in self.accounts:
+                if a["id"] == aid:
+                    a["video_quota_until"] = until
+                    a["note"] = ("视频额度用完（过去 7 天），预计 "
+                                 + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + " 恢复")
+                    a["checked_at"] = now
+            _write(self.cfg.accounts_file, self.accounts)
+            return until
+
+    def video_quota_blocked(self, now: float | None = None) -> dict[str, int]:
+        now = now or time.time()
+        return {a["id"]: int(a["video_quota_until"]) for a in self.accounts
+                if (a.get("video_quota_until") or 0) > now}
+
     def touch_keepalive(self, aid: str, ok: bool | None = True, note: str = ""):
         """ok=None 仅记录未确认的检测；保留上次账号状态、成功保活时间和有效期。"""
         with _LOCK:
