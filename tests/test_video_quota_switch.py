@@ -15,6 +15,10 @@ QUOTA_EN = ("模型未生成媒体，仅返回文本: That generation failed —
 QUOTA_WEEKLY = ("模型未生成媒体，仅返回文本: Muse: You\u2019ve reached your weekly video generation limit. "
                 "Upgrade now to create more videos. Upgrade")
 QUOTA_ZH = "模型未生成媒体，仅返回文本: 生成尝试被过去 7 天的视频额度挡下了，这次没有生成出视频。"
+QUOTA_NOT_RESET_ZH = "模型未生成媒体，仅返回文本: 这一镜仍没能生成：视频工具的本周限额尚未重置，没有产生 MP4，目前仍缺失。"
+QUOTA_NOT_RESET_EN = ("模型未生成媒体，仅返回文本: The shot is still missing: the video tool\u2019s limit "
+                      "hasn\u2019t reset yet, so no MP4 was produced.")
+RESET_FRAME = "模型未生成媒体，仅返回文本: 我把构图重置回首帧后发现人物位置冲突，先暂停生成。"
 CONFLICT = "模型未生成媒体，仅返回文本: 先暂停生成 — 首帧与文字描述有关键冲突，我没有自行取舍。"
 BUSY = "模型未生成媒体，仅返回文本: 这次生成失败了：视频服务当前繁忙，没有生成可播放的 MP4。"
 
@@ -30,7 +34,8 @@ with tempfile.TemporaryDirectory() as home:
     sys.modules[spec.name] = app
     spec.loader.exec_module(app)
 
-    for text, want in ((QUOTA_EN, True), (QUOTA_WEEKLY, True), (QUOTA_ZH, True), (CONFLICT, False), (BUSY, False)):
+    for text, want in ((QUOTA_EN, True), (QUOTA_WEEKLY, True), (QUOTA_ZH, True), (QUOTA_NOT_RESET_ZH, True),
+                       (QUOTA_NOT_RESET_EN, True), (RESET_FRAME, False), (CONFLICT, False), (BUSY, False)):
         assert app.is_video_quota_refusal(text) is want, text
     print("PASS: the weekly video limit is told apart from refusals and a busy service")
 

@@ -251,7 +251,11 @@ class MuseVideoQuotaExhausted(MuseGenerationError):
 
 VIDEO_QUOTA_REFUSAL = re.compile(
     r"video\s+(?:generation\s+)?limit|limit\s+for\s+the\s+(?:last|past)\s+7\s+days|(?:7|七)\s*天.{0,8}(?:视频)?.{0,4}(?:额度|上限|限额)"
-    r"|视频.{0,6}(?:额度|上限|限额).{0,12}(?:用完|已满|达到|到达|挡)",
+    r"|视频.{0,6}(?:额度|上限|限额).{0,12}(?:用完|已满|达到|到达|挡)"
+    r"|(?:本周|每周|这周|周)的?(?:视频)?(?:额度|上限|限额)"
+    r"|(?:额度|上限|限额).{0,6}(?:尚未|还没有?|没有|未)(?:重置|恢复|刷新)"
+    r"|weekly\s+(?:\w+\s+){0,3}limit"
+    r"|limit\s+(?:\w+\s+){0,4}(?:has\s*n[o\u2019']t|not)\s+(?:yet\s+)?(?:been\s+)?reset",
     re.IGNORECASE)
 
 
