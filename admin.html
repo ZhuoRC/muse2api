@@ -809,6 +809,27 @@ t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s"
   </form>
 </dialog>
 
+<dialog id="loginDialog" class="proxy-dialog" aria-labelledby="loginTitle">
+  <form id="loginForm" method="dialog">
+    <h2 id="loginTitle">网页登录</h2>
+    <p class="hint"><b id="loginAccount"></b></p>
+    <ol class="hint" style="padding-left:18px;margin:8px 0">
+      <li>点「打开登录窗口」，新标签页里是服务器上的浏览器。</li>
+      <li>在里面登录这个 muse.ai 账号（邮箱、密码、两步验证码），看到对话页就算登录上了。</li>
+      <li>回到这里点「完成」：读取 cookie、确认会话有效后写回账号，窗口随之关闭。</li>
+    </ol>
+    <p class="hint">登录窗口同一时间只能开一个；闲置 30 分钟自动关闭。</p>
+    <div id="loginError" role="alert"></div>
+    <div id="loginStatus" class="hint" role="status" aria-live="polite" style="white-space:pre-line"></div>
+    <div class="proxy-actions">
+      <button type="button" class="danger" id="loginCancel">关闭登录窗口</button>
+      <button type="button" class="ghost" id="loginOpen">打开登录窗口</button>
+      <button type="button" class="ghost" onclick="$('loginDialog').close()">稍后再说</button>
+      <button type="button" id="loginFinish">完成</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
 /* ================= 界面语言 / UI language =================
  * 中文是源语言；英文通过下面的词典在渲染时替换（静态文本、动态插入的节点、alert/confirm/prompt）。
@@ -1250,6 +1271,20 @@ const I18N_EN = {
   "免費方案": "Free",
   "✓ 会话有效，可正常生成": "✓ Session valid; generation should work",
   "✗ 保活失败: 未知错误": "✗ Keep-alive failed: unknown error",
+  "网页登录": "Web login",
+  "在服务器上开一个浏览器窗口，手动登录 muse.ai 后自动写回 cookie": "Open a browser window on the server, sign in to muse.ai by hand, and the cookies are written back automatically",
+  "点「打开登录窗口」，新标签页里是服务器上的浏览器。": "Click \"Open login window\"; the new tab shows a browser running on the server.",
+  "在里面登录这个 muse.ai 账号（邮箱、密码、两步验证码），看到对话页就算登录上了。": "Sign in to this muse.ai account there (email, password, 2FA code). Once you see the chat page you are signed in.",
+  "回到这里点「完成」：读取 cookie、确认会话有效后写回账号，窗口随之关闭。": "Come back and click \"Done\": the cookies are read, the session is verified and written to the account, and the window closes.",
+  "登录窗口同一时间只能开一个；闲置 30 分钟自动关闭。": "Only one login window can be open at a time; it closes after 30 minutes idle.",
+  "关闭登录窗口": "Close login window",
+  "打开登录窗口": "Open login window",
+  "稍后再说": "Later",
+  "完成": "Done",
+  "登录窗口已打开，在新标签页里登录": "Login window is open; sign in in the new tab",
+  "正在读取 cookie 并确认会话…": "Reading cookies and verifying the session…",
+  "登录窗口已关闭": "Login window closed",
+  "浏览器拦截了新标签页，请允许本站弹出窗口后再点「打开登录窗口」": "The browser blocked the new tab; allow pop-ups for this site and click \"Open login window\" again",
 };
 /* 含富文本的块：data-i18n="key" → 英文 innerHTML（须保留原有子元素的 id/class/属性） */
 const I18N_EN_HTML = {
@@ -1383,6 +1418,12 @@ const I18N_EN_PATTERNS = ([
   ["Git commit 失败: (.*)", "Git commit failed: $1"],
   ["Git push 失败: (.*)", "Git push failed: $1"],
   ["Chromium 启动失败: (.*)", "Failed to start Chromium: $1"],
+  ["账号 (.+?) 的登录窗口还开着，先在那边完成或取消", "The login window for account $1 is still open; finish or cancel it first"],
+  ["✓ 网页登录成功(.*?)（(\\d+) 条 cookie）", "✓ Web login succeeded$1 ($2 cookies)"],
+  ["还没有登录上 muse.ai（缺少 (.*?)），窗口已重新打开，登录后再点完成", "Not signed in to muse.ai yet (missing $1); the window was reopened, sign in and click Done again"],
+  ["muse.ai 不认这个会话（/api/session 401），窗口已重新打开，确认登录后再点完成", "muse.ai rejected this session (/api/session 401); the window was reopened, make sure you are signed in and click Done again"],
+  ["会话没能确认：(.*)，窗口已重新打开", "Session could not be verified: $1; the window was reopened"],
+  ["此环境缺少网页登录需要的组件：(.*?)（Docker 镜像已内置；本机部署请自行安装）", "This environment lacks components needed for web login: $1 (bundled in the Docker image; install them yourself on bare-metal deployments)"],
   ["/api/session 网络请求失败 \\((\\w+)\\)；请检查服务器网络/代理后重试", "/api/session network request failed ($1); check the server network/proxy and retry"],
   ["/api/session HTTP (\\d+)：访问被拒绝，请检查服务器出口/地区/访问限制；不能据此判定 Cookie 失效", "/api/session HTTP $1: Access denied; check the server egress IP/region/access restrictions. This does not mean the cookies are invalid"],
   ["/api/session HTTP (\\d+)：上游请求未成功，请稍后重试并检查服务器网络", "/api/session HTTP $1: Upstream request failed; retry later and check the server network"],
@@ -1839,6 +1880,7 @@ async function loadPool(){
           <button class="ghost mini" onclick="openProxy('${a.id}')">代理</button>
           <button class="ghost mini" onclick="toggleAcc('${a.id}', ${!a.enabled})">${a.enabled ? '禁用' : '启用'}</button>
           <button class="ghost mini" onclick="renameAcc('${a.id}','${esc(a.label)}')">改名</button>
+          <button class="ghost mini" onclick="openLogin('${a.id}')" title="在服务器上开一个浏览器窗口，手动登录 muse.ai 后自动写回 cookie">网页登录</button>
           <button class="ghost mini" onclick="updateCookies('${a.id}')">更新Cookie</button>
           <button class="danger mini" onclick="delAcc('${a.id}','${esc(a.label)}')">删除</button>
         </div></td>
@@ -2080,6 +2122,75 @@ async function renameAcc(id, old){
     toast('标签已更新', 'ok'); loadPool();
   }catch(e){ toast('改名失败：' + e.message, 'bad'); }
 }
+
+let loginAccountId = null;
+let loginBusy = false;
+function openLogin(id){
+  const account = accounts.find(a => a.id === id);
+  if (!account) return;
+  loginAccountId = id;
+  $('loginAccount').textContent = account.label;
+  $('loginError').textContent = '';
+  $('loginStatus').textContent = '';
+  $('loginDialog').showModal();
+  refreshLoginStatus();
+}
+async function refreshLoginStatus(){
+  const id = loginAccountId;
+  if (!id) return;
+  try{
+    const r = await api(`/admin/accounts/${id}/login-browser`);
+    if (loginAccountId !== id) return;
+    if (r.active) $('loginStatus').textContent = '登录窗口已打开，在新标签页里登录';
+    else if (r.busy_with) $('loginError').textContent = `账号 ${r.busy_with} 的登录窗口还开着，先在那边完成或取消`;
+  }catch(e){ $('loginError').textContent = e.message; }
+}
+$('loginOpen').addEventListener('click', async () => {
+  const id = loginAccountId;
+  if (!id || loginBusy) return;
+  const tab = window.open('about:blank', '_blank');
+  loginBusy = true;
+  $('loginError').textContent = '';
+  try{
+    const r = await api(`/admin/accounts/${id}/login-browser`, {method:'POST'});
+    if (tab) tab.location = r.view_url;
+    else $('loginError').textContent = '浏览器拦截了新标签页，请允许本站弹出窗口后再点「打开登录窗口」';
+    $('loginStatus').textContent = '登录窗口已打开，在新标签页里登录';
+  }catch(e){
+    if (tab) tab.close();
+    $('loginError').textContent = e.message;
+  }finally{ loginBusy = false; }
+});
+$('loginFinish').addEventListener('click', async () => {
+  const id = loginAccountId;
+  if (!id || loginBusy) return;
+  loginBusy = true;
+  $('loginError').textContent = '';
+  $('loginStatus').textContent = '正在读取 cookie 并确认会话…';
+  try{
+    const r = await api(`/admin/accounts/${id}/login-browser/finish`, {method:'POST'});
+    if (r.ok){
+      toast(`✓ ${r.note}（${r.cookie_count} 条 cookie）`, 'ok');
+      $('loginDialog').close();
+      loadPool();
+    } else {
+      $('loginStatus').textContent = '';
+      $('loginError').textContent = r.error || '未知错误';
+    }
+  }catch(e){
+    $('loginStatus').textContent = '';
+    $('loginError').textContent = e.message;
+  }finally{ loginBusy = false; }
+});
+$('loginCancel').addEventListener('click', async () => {
+  const id = loginAccountId;
+  if (!id || loginBusy) return;
+  try{
+    await api(`/admin/accounts/${id}/login-browser`, {method:'DELETE'});
+    $('loginStatus').textContent = '登录窗口已关闭';
+  }catch(e){ $('loginError').textContent = e.message; }
+});
+$('loginDialog').addEventListener('close', () => { loginAccountId = null; loginBusy = false; });
 
 async function updateCookies(id){
   const v = prompt('粘贴该账号最新的 Cookie 字符串：');

@@ -18,6 +18,9 @@ WORKDIR /app
 # 安装 Chromium、中文字体与核心依赖
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
+    xvfb \
+    x11vnc \
+    novnc \
     ffmpeg \
     fonts-wqy-zenhei \
     fonts-freefont-ttf \
@@ -32,7 +35,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制代码与必要目录
-COPY admin.html app.py cdp.py config.py engine.py store.py proxy.py generation_timing.py thumbnails.py version.json ./
+COPY admin.html app.py cdp.py config.py engine.py store.py proxy.py generation_timing.py thumbnails.py login_browser.py version.json ./
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
 COPY tools/ ./tools/

@@ -42,7 +42,7 @@ import time
 import uuid
 import zipfile
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
@@ -57,6 +57,8 @@ from engine import MuseProxyError, MuseSessionUnavailable
 from engine import MuseVideoQuotaError, MuseVideoQuotaExhausted, is_video_quota_refusal
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
+import login_browser
+from login_browser import LoginBrowser, LoginBrowserError
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
@@ -90,6 +92,7 @@ app.add_middleware(CORSMiddleware,
 
 store = Store(CFG)
 engine = MuseEngine(CFG)
+LOGIN_BROWSER = LoginBrowser(CFG)
 engine.proxy_resolver = lambda aid: (store.get_account(aid) or {}).get("proxy")
 
 
@@ -2269,6 +2272,153 @@ def relogin(_=Depends(auth)):
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=502)
 
 
+# ------------------------- 管理：网页登录（noVNC） -------------------------
+def _login_view(view: dict) -> dict:
+    out = dict(view)
+    if out.get("view_path"):
+        out["view_url"] = "/" + out.pop("view_path")
+    return out
+
+
+@app.post("/admin/accounts/{aid}/login-browser")
+async def open_login_browser(aid: str, _=Depends(auth)):
+    """在服务器上打开这个账号的网页登录窗口，返回 noVNC 查看地址（一次性票据，关窗即失效）。"""
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    try:
+        view = await asyncio.to_thread(LOGIN_BROWSER.start, aid, acc.get("label") or aid, acc.get("proxy"))
+    except LoginBrowserError as exc:
+        raise HTTPException(409, str(exc))
+    log.info("【网页登录】已为账号 %s (%s) 打开登录窗口", acc.get("label"), aid)
+    return _login_view(view)
+
+
+@app.get("/admin/accounts/{aid}/login-browser")
+def login_browser_status(aid: str, _=Depends(auth)):
+    return _login_view(LOGIN_BROWSER.status(aid))
+
+
+@app.delete("/admin/accounts/{aid}/login-browser")
+async def close_login_browser(aid: str, _=Depends(auth)):
+    closed = await asyncio.to_thread(LOGIN_BROWSER.close, aid)
+    return {"ok": True, "closed": closed}
+
+
+def _finish_login_sync(aid: str) -> dict:
+    acc = store.get_account(aid)
+    if not acc:
+        raise HTTPException(404, "账号不存在")
+    try:
+        cookies, expires = LOGIN_BROWSER.harvest(aid)
+    except LoginBrowserError as exc:
+        raise HTTPException(409, str(exc))
+    missing = [n for n in ESSENTIAL_COOKIES if n not in cookies]
+    if missing:
+        LOGIN_BROWSER.reopen(aid)
+        return {"ok": False, "error": f"还没有登录上 muse.ai（缺少 {', '.join(missing)}），窗口已重新打开，登录后再点完成"}
+    proxy = acc.get("proxy") or None
+    try:
+        res = engine.renew_session_http(cookies, expires, wake_vm=True, **({"proxy": proxy} if proxy else {}))
+    except MuseAuthError:
+        LOGIN_BROWSER.reopen(aid)
+        return {"ok": False, "error": "muse.ai 不认这个会话（/api/session 401），窗口已重新打开，确认登录后再点完成"}
+    except MuseSessionUnavailable as exc:
+        res = {"ok": False, "cookies": exc.cookies or cookies, "cookies_exp": exc.cookies_exp or expires,
+               "vm_state": None, "status": "unassigned"}
+    except Exception as exc:  # noqa: BLE001
+        LOGIN_BROWSER.reopen(aid)
+        return {"ok": False, "error": f"会话没能确认：{str(exc)[:200]}，窗口已重新打开"}
+    now = int(time.time())
+    note = ("网页登录成功" + (f" (VM: {res.get('vm_state') or 'RUNNING'})" if res.get("ok") else "，工作区暂未分配"))
+    store.update_account(aid, cookies=res["cookies"], cookies_exp=res.get("cookies_exp") or None,
+                         ok=True if res.get("ok") else None, note=note,
+                         expiry_anchor=now, synced_at=now if res.get("ok") else 0)
+    if res.get("ok"):
+        store.touch_keepalive(aid, True, note)
+    engine._last_http_renew.pop(aid, None)
+    LOGIN_BROWSER.close(aid)
+    log.info("【网页登录】账号 %s (%s) 已写回 %d 条 cookie", acc.get("label"), aid, len(res["cookies"]))
+    return {"ok": True, "id": aid, "cookie_count": len(res["cookies"]), "note": note}
+
+
+@app.post("/admin/accounts/{aid}/login-browser/finish")
+async def finish_login_browser(aid: str, _=Depends(auth)):
+    """关掉登录窗口、读出 cookie、经 /api/session 确认后写回账号；没登录上就重新打开窗口。"""
+    return await asyncio.to_thread(_finish_login_sync, aid)
+
+
+@app.get("/login-browser/{ticket}/{path:path}")
+def login_browser_static(ticket: str, path: str):
+    if not LOGIN_BROWSER.by_ticket(ticket):
+        raise HTTPException(404, "登录窗口已关闭或链接已失效")
+    root = login_browser.novnc_dir()
+    if not root:
+        raise HTTPException(404, "缺少 noVNC")
+    full = os.path.realpath(os.path.join(root, path or "vnc.html"))
+    if not full.startswith(os.path.realpath(root) + os.sep) or not os.path.isfile(full):
+        raise HTTPException(404, "not found")
+    return FileResponse(full, headers={"Cache-Control": "no-store"})
+
+
+@app.websocket("/login-browser/{ticket}/websockify")
+async def login_browser_ws(ws: WebSocket, ticket: str):
+    sess = LOGIN_BROWSER.by_ticket(ticket)
+    if not sess:
+        await ws.close(code=4404)
+        return
+    asked = [p.strip() for p in (ws.headers.get("sec-websocket-protocol") or "").split(",") if p.strip()]
+    await ws.accept(subprotocol="binary" if "binary" in asked else None)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", login_browser.VNC_PORT)
+    except OSError:
+        await ws.close(code=1011)
+        return
+
+    async def upstream():
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+            data = msg.get("bytes") or (msg.get("text") or "").encode()
+            if data:
+                writer.write(data)
+                await writer.drain()
+            sess.last_seen = time.time()
+
+    async def downstream():
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                return
+            await ws.send_bytes(data)
+            sess.last_seen = time.time()
+
+    tasks = [asyncio.create_task(upstream()), asyncio.create_task(downstream())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for t in tasks:
+            t.cancel()
+        writer.close()
+        try:
+            await ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _login_browser_reaper():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if await asyncio.to_thread(LOGIN_BROWSER.reap_idle):
+                log.info("【网页登录】登录窗口闲置超过 %d 秒，已关闭", login_browser.IDLE_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("【网页登录】清理闲置窗口失败: %s", exc)
+
+
 # ------------------------- 管理：额度 -------------------------
 def _quota_sync(aid: str) -> dict:
     """打开 Settings 面板实时读一个账号的额度并写回账号记录；读不到就抛错、不覆盖旧缓存。"""
@@ -2808,7 +2958,7 @@ REPO_URL = f"https://github.com/{REPO_SLUG}"
 MANAGED_DEPLOYMENT = os.environ.get("MUSE2API_MANAGED_DEPLOYMENT", "0") == "1"
 TRACKED_REPO_PATHS = [
     "app.py", "engine.py", "store.py", "cdp.py", "config.py", "proxy.py",
-    "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
+    "generation_timing.py", "thumbnails.py", "login_browser.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",
     "LICENSE", "extension", "deploy", "tools",
@@ -3078,8 +3228,10 @@ async def _startup():
         _persist_env("MUSE2API_KEY", new_key)
         log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_login_browser_reaper())
 
 
 @app.on_event("shutdown")
 def _shutdown():
+    LOGIN_BROWSER.close()
     engine.stop()

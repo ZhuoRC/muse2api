@@ -190,6 +190,18 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 2. 点击上方 **「⚡ 点击一键安装油猴脚本」** 链接，Tampermonkey 将自动弹出安装窗口，点击「安装」即可（无需手动复制粘贴代码）。
 3. 打开 [muse.ai](https://muse.ai/) 网页，右下角将出现 **「⚡」** 悬浮图标，点击即可展开配置面板并一键推送入库（亦支持自动复制剪贴板兜底）。
 
+### 方式 C：网页登录（会话失效后在服务器上重新登录）
+保活报「会话认证失败 (/api/session HTTP 401)」说明这个账号的会话已经失效，只能重新登录。不想在自己的浏览器里登录再导出时，可以直接在服务器上登录：
+
+1. 账号池里这一行点 **「网页登录」**，对话框里点 **「打开登录窗口」**。新标签页里是服务器上的 Chromium（经 noVNC 显示）。
+2. 在里面登录这个 muse.ai 账号，看到对话页即可。
+3. 回到对话框点 **「完成」**：服务关掉登录窗口、读出 cookie（含 httpOnly）、经 `/api/session` 确认会话有效后写回账号。没登录上会提示并重新打开窗口。
+
+- 登录窗口是普通浏览器，不带远程调试参数；读 cookie 时才换成无头实例。每个账号一份独立的登录 profile（`$MUSE2API_PROFILE_ROOT/login/<账号 ID>`），与生成用的浏览器分开。
+- VNC 只监听容器内 `127.0.0.1`，不需要额外开端口：noVNC 页面和画面都经服务自己的 `/login-browser/<票据>/…` 转发，票据随窗口关闭失效。
+- 同一时间只能开一个登录窗口，闲置 30 分钟自动关闭。账号代理带用户名密码时不支持。
+- Docker 镜像已内置 Xvfb、x11vnc、noVNC；裸机部署要自己装这三样（Debian / Ubuntu：`apt install xvfb x11vnc novnc`）。
+
 ---
 
 ## 📖 API 调用示例
@@ -415,6 +427,8 @@ Nginx 反代需把 `client_max_body_size` 调到 200M 左右，否则大素材�
 | `MUSE2API_PUBLIC_BASE` | `空` | 对外完整 URL 前缀，留空时前端自动识别访问来源 |
 | `MUSE2API_CHROMIUM` | `chromium` | 浏览器可执行程序完整路径 |
 | `MUSE2API_CDP_PORT` | `19210` | 内部 CDP 调试通信端口 |
+| `MUSE2API_LOGIN_DISPLAY` / `MUSE2API_LOGIN_VNC_PORT` / `MUSE2API_LOGIN_CDP_PORT` | `77` / `5977` / `19212` | 网页登录窗口用的 X 显示号、VNC 端口（只监听 127.0.0.1）、读 cookie 时的 CDP 端口 |
+| `MUSE2API_LOGIN_IDLE_TIMEOUT` | `1800` | 网页登录窗口闲置多少秒后自动关闭 |
 | `MUSE2API_CONCURRENCY` | `2` | 最大并发生成任务数（支持随服务器资源自由调高，默认 2） |
 | `MUSE2API_IMAGE_TIMEOUT` | `240` | 生图超时上限（秒） |
 | `MUSE2API_VIDEO_TIMEOUT` | `600` | 生视频超时上限（秒） |
