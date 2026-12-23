@@ -385,10 +385,10 @@
       <div class="hint" data-i18n="keepalive-hint">系统已开启<b>后台每 15 分钟检查一轮</b>：从没保活过、或距上次超过 6 小时且会话 36 小时内到期 / 状态异常的账号才会续期；并做<b>多账号公平轮转（LRU）</b>。「测试」会真实打开 muse.ai 验证会话。</div>
       <div class="tblwrap"><table>
         <thead><tr>
-          <th>标签</th><th>账号 ID</th><th>状态</th><th>有效期</th><th>额度</th><th data-i18n="col-enabled">启用</th><th>Cookie</th>
+          <th>标签</th><th>账号 ID</th><th>状态</th><th>有效期</th><th>额度</th><th>视频额度</th><th data-i18n="col-enabled">启用</th><th>Cookie</th>
           <th>最后使用</th><th>保活</th><th>备注</th><th style="min-width:250px">操作</th>
         </tr></thead>
-        <tbody id="poolBody"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
+        <tbody id="poolBody"><tr><td colspan="12" class="empty">加载中…</td></tr></tbody>
       </table></div>
     </div>
   </section>
@@ -962,6 +962,8 @@ const I18N_EN = {
   "保活": "Keep-alive",
   "即将保活": "due now",
   "不保活": "not kept alive",
+  "视频额度": "Video quota",
+  "没被视频周额度拦下。muse 不显示视频还剩几次，出视频被拒才知道用完了": "Not held back by the weekly video limit. Muse does not show how many videos are left; we only learn it is used up when a video is refused",
   "导入后自动测试中…": "Testing after import…",
   "⚡ 一键保活所有账号": "⚡ Keep all accounts alive now",
   "📊 查询所有账号额度": "📊 Check quota of all accounts",
@@ -1325,6 +1327,8 @@ const I18N_EN_PATTERNS = ([
   ["下次 (\\d+) 分钟后", "next in $1 min"],
   ["下次 (\\d+) 小时后", "next in $1 h"],
   ["下次 (\\d+) 天后", "next in $1 d"],
+  ["用完 · (\\d\\d:\\d\\d) 后再试", "Used up · retry after $1"],
+  ["视频周额度用完，出视频时跳过这个账号，到点后再试：(.*)", "Weekly video limit used up: videos skip this account until $1, then it is tried again"],
   ["上次保活：(.*?)；下次：(.*)", "Last keep-alive: $1; next: $2"],
   ["(\\d+) / (\\d+)（已隐藏 (\\d+) 个禁用账号）", "$1 / $2 ($3 disabled hidden)"],
   ["没有启用的账号（已隐藏 (\\d+) 个禁用账号，勾选「显示已禁用账号」查看）", "No enabled accounts ($1 disabled hidden; tick \"Show disabled accounts\" to see them)"],
@@ -1603,6 +1607,19 @@ function until(ts){
   if (s < 86400) return '下次 ' + Math.floor(s/3600) + ' 小时后';
   return '下次 ' + Math.floor(s/86400) + ' 天后';
 }
+function clockOf(ts){
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2,'0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function videoQuotaCell(a){
+  const t = a.video_quota_until;
+  if (!t || t <= Date.now()/1000){
+    return '<td><span class="badge mute" title="没被视频周额度拦下。muse 不显示视频还剩几次，出视频被拒才知道用完了">—</span></td>';
+  }
+  const title = '视频周额度用完，出视频时跳过这个账号，到点后再试：' + fmtTime(t);
+  return `<td style="white-space:nowrap"><span class="badge bad" title="${esc(title)}">用完 · ${clockOf(t)} 后再试</span></td>`;
+}
 function keepaliveCell(a){
   const last = ago(a.last_keepalive);
   const next = a.next_keepalive_at ? until(a.next_keepalive_at) : '不保活';
@@ -1848,11 +1865,11 @@ async function loadPool(){
     }
 
     if (!accounts.length){
-      $('poolBody').innerHTML = '<tr><td colspan="11" class="empty">还没有账号。去「获取 Cookie」页签按三步导入一个</td></tr>';
+      $('poolBody').innerHTML = '<tr><td colspan="12" class="empty">还没有账号。去「获取 Cookie」页签按三步导入一个</td></tr>';
       return;
     }
     if (!shown.length){
-      $('poolBody').innerHTML = `<tr><td colspan="11" class="empty">没有启用的账号（已隐藏 ${hidden} 个禁用账号，勾选「显示已禁用账号」查看）</td></tr>`;
+      $('poolBody').innerHTML = `<tr><td colspan="12" class="empty">没有启用的账号（已隐藏 ${hidden} 个禁用账号，勾选「显示已禁用账号」查看）</td></tr>`;
       return;
     }
     $('poolBody').innerHTML = shown.map(a => {
@@ -1868,6 +1885,7 @@ async function loadPool(){
         <td>${badge}${miss}</td>
         <td>${expiryBadge(a)}</td>
         <td>${quotaBadge(a)}</td>
+        ${videoQuotaCell(a)}
         <td>${a.enabled ? '<span class="badge ok">开</span>' : '<span class="badge mute">关</span>'}</td>
         <td class="mono">${a.cookie_count}</td>
         <td class="mono" title="${a.last_used ? fmtTime(a.last_used) : ''}">${ago(a.last_used)}</td>
@@ -1888,8 +1906,8 @@ async function loadPool(){
     }).join('');
   }catch(e){
     $('poolBody').innerHTML = authOK === false
-      ? '<tr><td colspan="11" class="empty">🔑 请先在右上角填入 API Key 并点「保存」</td></tr>'
-      : `<tr><td colspan="11" class="empty">加载失败：${esc(e.message)}</td></tr>`;
+      ? '<tr><td colspan="12" class="empty">🔑 请先在右上角填入 API Key 并点「保存」</td></tr>'
+      : `<tr><td colspan="12" class="empty">加载失败：${esc(e.message)}</td></tr>`;
   }
 }
 
